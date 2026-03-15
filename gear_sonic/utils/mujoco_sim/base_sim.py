@@ -7,6 +7,7 @@ BaseSimulator wraps DefaultEnv with rate-limiting and viewer/image update loops.
 
 import os
 import pathlib
+import json
 from pathlib import Path
 import pickle
 import tempfile
@@ -216,6 +217,56 @@ class DefaultEnv:
             self.viewer.cam.lookat = np.array([0, 0, 0.5])
             self.viewer.cam.type = mujoco.mjtCamera.mjCAMERA_TRACKING
             self.viewer.cam.trackbodyid = self.mj_model.body("pelvis").id
+
+        # Optional external ghost-target overlay in MuJoCo viewer.
+        # This is visual-only (user_scn), so there is no physical interaction.
+        target_ghost_qpos_file = self.config.get("TARGET_GHOST_QPOS_FILE", "")
+        self.target_ghost_qpos_file = (
+            Path(target_ghost_qpos_file) if target_ghost_qpos_file else None
+        )
+        self.target_ghost_alpha = float(self.config.get("TARGET_GHOST_ALPHA", 0.45))
+        self._target_ghost_mtime = -1.0
+        self._target_ghost_qpos: np.ndarray | None = None
+        self._target_track_target_points: dict[str, np.ndarray] = {}
+        self._target_track_current_points: dict[str, np.ndarray] = {}
+        self._target_ghost_data = mujoco.MjData(self.mj_model)
+        self._target_ghost_warned_no_scene = False
+        self._target_ghost_loaded_once = False
+        self._target_ghost_drawn_once = False
+        robot_body_names = get_subtree_body_names(self.mj_model, self.mj_model.body(self.root_body).id)
+        robot_body_ids = {self.mj_model.body(n).id for n in robot_body_names}
+        # Render robot geoms as a visual-only ghost (excluding planes).
+        self._target_ghost_geom_ids = [
+            gid
+            for gid in range(self.mj_model.ngeom)
+            if int(self.mj_model.geom_bodyid[gid]) in robot_body_ids
+            and int(self.mj_model.geom_type[gid]) != int(mujoco.mjtGeom.mjGEOM_PLANE)
+        ]
+        # Live current-point tracking anchors (from sim mj_data, not external JSON).
+        self._track_head_offset_local = np.array([0.0, 0.0, 0.24], dtype=np.float64)
+        self._track_head_render_offset = 0.20  # 20 cm along torso->head direction
+        self._track_anchor_ids: dict[str, int] = {}
+        anchor_candidates = {
+            "head": ["head_link", "torso_link"],
+            "left_hand": ["left_wrist_yaw_link", "left_wrist_pitch_link", "left_wrist_roll_link"],
+            "right_hand": ["right_wrist_yaw_link", "right_wrist_pitch_link", "right_wrist_roll_link"],
+            "left_foot": ["left_ankle_roll_link", "left_ankle_pitch_link"],
+            "right_foot": ["right_ankle_roll_link", "right_ankle_pitch_link"],
+        }
+        for label, names in anchor_candidates.items():
+            for name in names:
+                body_id = mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_BODY, name)
+                if body_id >= 0:
+                    self._track_anchor_ids[label] = int(body_id)
+                    break
+        self._track_torso_body_id = -1
+        self._track_head_body_id = -1
+        torso_id = mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_BODY, "torso_link")
+        if torso_id >= 0:
+            self._track_torso_body_id = int(torso_id)
+        head_id = mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_BODY, "head_link")
+        if head_id >= 0:
+            self._track_head_body_id = int(head_id)
 
         self.body_joint_index = []
         self.left_hand_index = []
@@ -449,7 +500,206 @@ class DefaultEnv:
 
     def update_viewer(self):
         if self.viewer is not None:
+            self._update_target_ghost_overlay()
             self.viewer.sync()
+
+    def _update_target_ghost_overlay(self):
+        if self.viewer is None or self.target_ghost_qpos_file is None:
+            return
+        if not self.target_ghost_qpos_file.exists():
+            return
+
+        try:
+            mtime = self.target_ghost_qpos_file.stat().st_mtime
+            if mtime > self._target_ghost_mtime:
+                with self.target_ghost_qpos_file.open("r", encoding="utf-8") as f:
+                    raw = json.load(f)
+
+                # Track mode payload:
+                # {"target": {k:[x,y,z]}, "current": {k:[x,y,z]}, "error": {...}}
+                if isinstance(raw, dict) and (
+                    isinstance(raw.get("target"), dict) or isinstance(raw.get("current"), dict)
+                ):
+                    def _to_points_dict(obj):
+                        out = {}
+                        if not isinstance(obj, dict):
+                            return out
+                        for k, v in obj.items():
+                            if isinstance(v, (list, tuple)) and len(v) >= 3:
+                                out[k] = np.array([float(v[0]), float(v[1]), float(v[2])], dtype=np.float64)
+                        return out
+
+                    self._target_track_target_points = _to_points_dict(raw.get("target", {}))
+                    self._target_track_current_points = _to_points_dict(raw.get("current", {}))
+                    self._target_ghost_qpos = None
+                    self._target_ghost_mtime = mtime
+                    if not self._target_ghost_loaded_once:
+                        print(
+                            f"[GhostOverlay] loaded 5-point track payload from {self.target_ghost_qpos_file}"
+                        )
+                        self._target_ghost_loaded_once = True
+
+                qpos = None
+                # Support {"qpos":[...]} and raw list formats.
+                if isinstance(raw, dict) and isinstance(raw.get("qpos"), (list, tuple)):
+                    qpos = np.asarray(raw["qpos"], dtype=np.float64)
+                elif isinstance(raw, (list, tuple)):
+                    qpos = np.asarray(raw, dtype=np.float64)
+
+                if qpos is not None and qpos.size >= self.mj_model.nq:
+                    self._target_ghost_qpos = qpos[: self.mj_model.nq].copy()
+                    self._target_ghost_mtime = mtime
+                    if not self._target_ghost_loaded_once:
+                        print(
+                            f"[GhostOverlay] loaded qpos from {self.target_ghost_qpos_file} "
+                            f"(nq={self._target_ghost_qpos.size})"
+                        )
+                        self._target_ghost_loaded_once = True
+        except Exception:
+            return
+
+        try:
+            with self.viewer.lock():
+                scn = self.viewer.user_scn
+                if scn.maxgeom <= 0:
+                    if not self._target_ghost_warned_no_scene:
+                        print("[GhostOverlay] user_scn.maxgeom=0, cannot draw ghost.")
+                        self._target_ghost_warned_no_scene = True
+                    return
+                scn.ngeom = 0
+                # Draw point-track overlay when provided.
+                if self._target_track_target_points or self._target_track_current_points:
+                    # Use large, bright markers for easy visibility in MuJoCo viewer.
+                    target_radius = np.array([0.023, 0.023, 0.023], dtype=np.float64)
+                    current_radius = np.array([0.038, 0.038, 0.038], dtype=np.float64)
+                    target_head_radius = np.array([0.031, 0.031, 0.031], dtype=np.float64)
+                    current_head_radius = np.array([0.050, 0.050, 0.050], dtype=np.float64)
+                    mat = np.eye(3, dtype=np.float64).flatten()
+                    live_current_points = self._get_live_track_current_points()
+
+                    for label, p in self._target_track_target_points.items():
+                        if scn.ngeom >= scn.maxgeom:
+                            break
+                        p_draw = p.copy()
+                        if label == "head":
+                            p_draw = p_draw + self._get_head_link_direction_world() * self._track_head_render_offset
+                        geom = scn.geoms[scn.ngeom]
+                        mujoco.mjv_initGeom(
+                            geom,
+                            int(mujoco.mjtGeom.mjGEOM_SPHERE),
+                            target_head_radius if label == "head" else target_radius,
+                            p_draw,
+                            mat,
+                            np.array([1.0, 0.0, 0.0, 1.0], dtype=np.float32),
+                        )
+                        geom.category = int(mujoco.mjtCatBit.mjCAT_DECOR)
+                        geom.emission = 0.8
+                        scn.ngeom += 1
+
+                    for label, p in live_current_points.items():
+                        if scn.ngeom >= scn.maxgeom:
+                            break
+                        p_draw = p.copy()
+                        if label == "head":
+                            p_draw = p_draw + self._get_head_link_direction_world() * self._track_head_render_offset
+                        geom = scn.geoms[scn.ngeom]
+                        mujoco.mjv_initGeom(
+                            geom,
+                            int(mujoco.mjtGeom.mjGEOM_SPHERE),
+                            current_head_radius if label == "head" else current_radius,
+                            p_draw,
+                            mat,
+                            np.array([0.0, 1.0, 1.0, 1.0], dtype=np.float32),
+                        )
+                        geom.category = int(mujoco.mjtCatBit.mjCAT_DECOR)
+                        geom.emission = 1.0
+                        scn.ngeom += 1
+
+                    if (not self._target_ghost_drawn_once) and scn.ngeom > 0:
+                        print(
+                            f"[GhostOverlay] drew {scn.ngeom} tracking points "
+                            f"(target + live current from sim joints)"
+                        )
+                        self._target_ghost_drawn_once = True
+                    return
+
+                if self._target_ghost_qpos is None:
+                    return
+
+                self._target_ghost_data.qpos[:] = self._target_ghost_qpos
+                self._target_ghost_data.qvel[:] = 0.0
+                mujoco.mj_forward(self.mj_model, self._target_ghost_data)
+
+                for gid in self._target_ghost_geom_ids:
+                    if scn.ngeom >= scn.maxgeom:
+                        break
+                    geom = scn.geoms[scn.ngeom]
+                    geom_type = int(self.mj_model.geom_type[gid])
+                    size = np.asarray(self.mj_model.geom_size[gid], dtype=np.float64)
+                    pos = np.asarray(self._target_ghost_data.geom_xpos[gid], dtype=np.float64).copy()
+                    pos[2] += 0.002  # Avoid z-fighting when close to the real robot.
+                    mat = np.asarray(self._target_ghost_data.geom_xmat[gid], dtype=np.float64)
+                    base_rgba = np.asarray(self.mj_model.geom_rgba[gid], dtype=np.float32)
+                    rgb = 0.35 * base_rgba[:3] + 0.65 * np.array([1.0, 0.15, 0.15], dtype=np.float32)
+                    rgba = np.array([rgb[0], rgb[1], rgb[2], self.target_ghost_alpha], dtype=np.float32)
+                    mujoco.mjv_initGeom(
+                        geom,
+                        geom_type,
+                        size,
+                        pos,
+                        mat,
+                        rgba,
+                    )
+                    geom.dataid = int(self.mj_model.geom_dataid[gid])
+                    geom.objtype = int(mujoco.mjtObj.mjOBJ_GEOM)
+                    geom.objid = int(gid)
+                    geom.category = int(mujoco.mjtCatBit.mjCAT_DECOR)
+                    geom.emission = 0.35
+                    scn.ngeom += 1
+
+                if (not self._target_ghost_drawn_once) and scn.ngeom > 0:
+                    print(f"[GhostOverlay] drew {scn.ngeom} ghost geoms (alpha={self.target_ghost_alpha:.2f})")
+                    self._target_ghost_drawn_once = True
+        except Exception:
+            return
+
+    def _get_live_track_current_points(self) -> dict[str, np.ndarray]:
+        out: dict[str, np.ndarray] = {}
+        for label, body_id in self._track_anchor_ids.items():
+            p = np.asarray(self.mj_data.xpos[body_id], dtype=np.float64).copy()
+            if label == "head":
+                body_name = mujoco.mj_id2name(self.mj_model, mujoco.mjtObj.mjOBJ_BODY, body_id)
+                # If no explicit head body exists, lift torso point to approximate head position.
+                if body_name != "head_link":
+                    quat_wxyz = np.asarray(self.mj_data.xquat[body_id], dtype=np.float64)
+                    quat_xyzw = np.array(
+                        [quat_wxyz[1], quat_wxyz[2], quat_wxyz[3], quat_wxyz[0]],
+                        dtype=np.float64,
+                    )
+                    p = p + Rotation.from_quat(quat_xyzw).apply(self._track_head_offset_local)
+            out[label] = p
+        return out
+
+    def _get_head_link_direction_world(self) -> np.ndarray:
+        # Direction from torso toward head in world frame.
+        # Falls back to torso local +Z if head_link is unavailable.
+        if self._track_torso_body_id >= 0 and self._track_head_body_id >= 0:
+            torso = np.asarray(self.mj_data.xpos[self._track_torso_body_id], dtype=np.float64)
+            head = np.asarray(self.mj_data.xpos[self._track_head_body_id], dtype=np.float64)
+            v = head - torso
+            n = np.linalg.norm(v)
+            if n > 1e-6:
+                return v / n
+
+        if self._track_torso_body_id >= 0:
+            quat_wxyz = np.asarray(self.mj_data.xquat[self._track_torso_body_id], dtype=np.float64)
+            quat_xyzw = np.array([quat_wxyz[1], quat_wxyz[2], quat_wxyz[3], quat_wxyz[0]], dtype=np.float64)
+            v = Rotation.from_quat(quat_xyzw).apply(np.array([0.0, 0.0, 1.0], dtype=np.float64))
+            n = np.linalg.norm(v)
+            if n > 1e-6:
+                return v / n
+
+        return np.array([0.0, 0.0, 1.0], dtype=np.float64)
 
     def update_viewer_camera(self):
         if self.viewer is not None:

@@ -89,6 +89,8 @@ def override_wbc_config(
         "waist_pitch_limit": config.waist_pitch_limit,
         "hand_torque_limit": config.hand_torque_limit,
         "enable_natural_walk": config.enable_natural_walk,
+        "TARGET_GHOST_QPOS_FILE": config.target_ghost_qpos_file,
+        "TARGET_GHOST_ALPHA": config.target_ghost_alpha,
     }
 
     if missed_keys_only:
@@ -341,6 +343,12 @@ class SimLoopConfig(BaseConfig):
 
     camera_port: int = 5555
     """Camera port for image publishing"""
+
+    target_ghost_qpos_file: str = "ydy_scripts/outputs/mujoco_target_points_track.json"
+    """JSON file for MuJoCo overlay payload (5-point track or legacy ghost qpos)."""
+
+    target_ghost_alpha: float = 0.45
+    """Ghost robot transparency alpha in MuJoCo viewer (0~1)."""
 
     verbose: bool = False
     """Verbose output, override the base config verbose"""
