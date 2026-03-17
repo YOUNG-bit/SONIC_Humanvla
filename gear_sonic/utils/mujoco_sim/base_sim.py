@@ -21,6 +21,8 @@ import mujoco.viewer
 import numpy as np
 from scipy.spatial.transform import Rotation
 from unitree_sdk2py.core.channel import ChannelFactoryInitialize
+import zmq
+import msgpack
 
 from gear_sonic.utils.mujoco_sim.metric_utils import check_contact, check_height
 from gear_sonic.utils.mujoco_sim.sim_utils import get_subtree_body_names
@@ -140,10 +142,116 @@ class DefaultEnv:
 
         return default_dof_properties
 
+    def _load_mj_model_with_target_ref_robot(self, xml_path: str) -> mujoco.MjModel:
+        if not bool(self.config.get("TARGET_GHOST_ZMQ_ENABLE", False)):
+            return mujoco.MjModel.from_xml_path(xml_path)
+
+        prefix = "target_ghost_"
+        base_xml_path = pathlib.Path(xml_path).resolve()
+        ghost_xml_path = (
+            pathlib.Path(GEAR_SONIC_ROOT) / "gear_sonic_deploy" / "g1" / "g1_29dof_old.xml"
+        ).resolve()
+        ghost_alpha = float(self.config.get("TARGET_GHOST_ALPHA", 0.35))
+
+        with tempfile.NamedTemporaryFile(
+            mode="w+", delete=False, suffix=".xml", dir=str(base_xml_path.parent)
+        ) as expanded_file:
+            expanded_xml_path = expanded_file.name
+
+        base_model = mujoco.MjModel.from_xml_path(str(base_xml_path))
+        mujoco.mj_saveLastXML(expanded_xml_path, base_model)
+        merged_xml_path = ""
+
+        try:
+            main_tree = ET.parse(expanded_xml_path)
+            main_root = main_tree.getroot()
+            ghost_tree = ET.parse(str(ghost_xml_path))
+            ghost_root = ghost_tree.getroot()
+
+            def prefix_name_attrs(elem: ET.Element):
+                if "name" in elem.attrib:
+                    elem.attrib["name"] = prefix + elem.attrib["name"]
+                for child in elem:
+                    prefix_name_attrs(child)
+
+            def prefix_ref_attrs(elem: ET.Element):
+                for attr in ["mesh", "material", "class", "childclass"]:
+                    if attr in elem.attrib:
+                        elem.attrib[attr] = prefix + elem.attrib[attr]
+                for child in elem:
+                    prefix_ref_attrs(child)
+
+            def tint_ghost_geoms(elem: ET.Element):
+                if elem.tag == "geom":
+                    elem.attrib["contype"] = "0"
+                    elem.attrib["conaffinity"] = "0"
+                    elem.attrib["density"] = "0"
+                    elem.attrib["group"] = "1"
+                    elem.attrib["rgba"] = f"0.95 0.15 0.15 {ghost_alpha:.3f}"
+                for child in elem:
+                    tint_ghost_geoms(child)
+
+            main_asset = main_root.find("asset")
+            if main_asset is None:
+                main_asset = ET.SubElement(main_root, "asset")
+            ghost_asset = ghost_root.find("asset")
+            if ghost_asset is not None:
+                for asset_child in list(ghost_asset):
+                    prefix_name_attrs(asset_child)
+                    prefix_ref_attrs(asset_child)
+                    if asset_child.tag == "mesh" and "file" in asset_child.attrib:
+                        asset_child.attrib["file"] = str(
+                            (ghost_xml_path.parent / "meshes" / asset_child.attrib["file"]).resolve()
+                        )
+                    main_asset.append(asset_child)
+
+            main_default = main_root.find("default")
+            if main_default is None:
+                main_default = ET.SubElement(main_root, "default")
+            ghost_default = ghost_root.find("default")
+            if ghost_default is not None:
+                for default_child in list(ghost_default):
+                    prefix_name_attrs(default_child)
+                    prefix_ref_attrs(default_child)
+                    main_default.append(default_child)
+
+            main_worldbody = main_root.find("worldbody")
+            ghost_worldbody = ghost_root.find("worldbody")
+            if main_worldbody is None or ghost_worldbody is None:
+                raise ValueError("Failed to locate worldbody while merging target ref robot.")
+            ghost_body = ghost_worldbody.find("body")
+            if ghost_body is None:
+                raise ValueError("Failed to locate ghost root body while merging target ref robot.")
+            prefix_name_attrs(ghost_body)
+            prefix_ref_attrs(ghost_body)
+            tint_ghost_geoms(ghost_body)
+            main_worldbody.append(ghost_body)
+
+            with tempfile.NamedTemporaryFile(
+                mode="w+", delete=False, suffix=".xml", dir=str(base_xml_path.parent)
+            ) as merged_file:
+                merged_file.write(ET.tostring(main_root, encoding="unicode"))
+                merged_xml_path = merged_file.name
+
+            print(f"[GhostOverlay] merged target ref robot into scene from {ghost_xml_path.name}")
+            return mujoco.MjModel.from_xml_path(merged_xml_path)
+        finally:
+            if os.path.exists(expanded_xml_path):
+                os.remove(expanded_xml_path)
+            if merged_xml_path and os.path.exists(merged_xml_path):
+                os.remove(merged_xml_path)
+
     def init_scene(self):
         """Initialize the default robot scene"""
         xml_path = str(pathlib.Path(GEAR_SONIC_ROOT) / self.config["ROBOT_SCENE"])
-        self.mj_model = mujoco.MjModel.from_xml_path(xml_path)
+        self._target_ref_prefix = "target_ghost_"
+        self._primary_robot_nq = self.qpos_offset + self.num_body_dof + 2 * self.num_hand_dof if hasattr(self, "qpos_offset") else 50
+        self._target_ref_root_qpos_adr = None
+        self._target_ref_root_qvel_adr = None
+        self._target_ref_body_qpos_adrs = np.array([], dtype=np.int32)
+        self._target_ref_body_qvel_adrs = np.array([], dtype=np.int32)
+        self._target_ref_robot_active = bool(self.config.get("TARGET_GHOST_ZMQ_ENABLE", False))
+        self.mj_model = self._load_mj_model_with_target_ref_robot(xml_path)
         self.mj_data = mujoco.MjData(self.mj_model)
         self.mj_model.opt.timestep = self.sim_dt
         self.torso_index = mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_BODY, "torso_link")
@@ -176,8 +284,31 @@ class DefaultEnv:
                     "No root link found --"
                     "The absolute static root will make the simulation unstable."
                 )
+        self._primary_robot_nq = self.qpos_offset + self.num_body_dof + 2 * self.num_hand_dof
+
+        if self._target_ref_robot_active:
+            root_joint_name = f"{self._target_ref_prefix}floating_base_joint"
+            root_joint_id = mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_JOINT, root_joint_name)
+            if root_joint_id >= 0:
+                self._target_ref_root_qpos_adr = int(self.mj_model.jnt_qposadr[root_joint_id])
+                self._target_ref_root_qvel_adr = int(self.mj_model.jnt_dofadr[root_joint_id])
+            ghost_joint_addrs = []
+            ghost_dof_addrs = []
+            for j in range(self.mj_model.njnt):
+                name = self.mj_model.joint(j).name
+                if not name.startswith(self._target_ref_prefix):
+                    continue
+                if name == root_joint_name:
+                    continue
+                ghost_joint_addrs.append(int(self.mj_model.jnt_qposadr[j]))
+                ghost_dof_addrs.append(int(self.mj_model.jnt_dofadr[j]))
+            if ghost_joint_addrs:
+                order = np.argsort(np.asarray(ghost_joint_addrs))
+                self._target_ref_body_qpos_adrs = np.asarray(ghost_joint_addrs, dtype=np.int32)[order]
+                self._target_ref_body_qvel_adrs = np.asarray(ghost_dof_addrs, dtype=np.int32)[order]
 
         # Enable the elastic band
+        self.elastic_band = None
         if self.config["ENABLE_ELASTIC_BAND"] and self.use_floating_root_link:
             self.elastic_band = ElasticBand()
             if "g1" in self.config["ROBOT_TYPE"]:
@@ -194,7 +325,7 @@ class DefaultEnv:
                 self.viewer = mujoco.viewer.launch_passive(
                     self.mj_model,
                     self.mj_data,
-                    key_callback=self.elastic_band.MujuocoKeyCallback,
+                    key_callback=self._mujoco_key_callback,
                     show_left_ui=False,
                     show_right_ui=False,
                 )
@@ -204,7 +335,11 @@ class DefaultEnv:
         else:
             if self.onscreen:
                 self.viewer = mujoco.viewer.launch_passive(
-                    self.mj_model, self.mj_data, show_left_ui=False, show_right_ui=False
+                    self.mj_model,
+                    self.mj_data,
+                    key_callback=self._mujoco_key_callback,
+                    show_left_ui=False,
+                    show_right_ui=False,
                 )
             else:
                 mujoco.mj_forward(self.mj_model, self.mj_data)
@@ -227,21 +362,58 @@ class DefaultEnv:
         self.target_ghost_alpha = float(self.config.get("TARGET_GHOST_ALPHA", 0.45))
         self._target_ghost_mtime = -1.0
         self._target_ghost_qpos: np.ndarray | None = None
+        self._target_track_mode = "none"
         self._target_track_target_points: dict[str, np.ndarray] = {}
         self._target_track_current_points: dict[str, np.ndarray] = {}
+        self._target_track_target_qpos: np.ndarray | None = None
+        self._target_track_target_point_overrides: dict[str, np.ndarray] = {}
+        self._goal_markers: list[dict[str, np.ndarray | float | str]] = []
+        self._target_track_last_err_log_t = 0.0
+        self._target_ref_root_err_last_log_t = 0.0
+        self._target_track_drawn_once = False
         self._target_ghost_data = mujoco.MjData(self.mj_model)
-        self._target_ghost_warned_no_scene = False
         self._target_ghost_loaded_once = False
-        self._target_ghost_drawn_once = False
-        robot_body_names = get_subtree_body_names(self.mj_model, self.mj_model.body(self.root_body).id)
-        robot_body_ids = {self.mj_model.body(n).id for n in robot_body_names}
-        # Render robot geoms as a visual-only ghost (excluding planes).
-        self._target_ghost_geom_ids = [
-            gid
-            for gid in range(self.mj_model.ngeom)
-            if int(self.mj_model.geom_bodyid[gid]) in robot_body_ids
-            and int(self.mj_model.geom_type[gid]) != int(mujoco.mjtGeom.mjGEOM_PLANE)
-        ]
+        self._target_ref_root_align_rot = Rotation.identity()
+        self._target_ref_root_align_pos = np.zeros(3, dtype=np.float64)
+        self._target_ref_root_reanchor_requested = False
+        self._target_ghost_zmq_enabled = bool(self.config.get("TARGET_GHOST_ZMQ_ENABLE", False))
+        self._target_ghost_zmq_socket = None
+        self._target_ghost_zmq_topic = str(self.config.get("TARGET_GHOST_ZMQ_TOPIC", "g1_debug"))
+        self._target_ghost_zmq_last_recv_t = 0.0
+        self._target_ghost_zmq_logged_once = False
+        live_root_pose_file = self.config.get("LIVE_ROOT_POSE_FILE", "")
+        self.live_root_pose_file = Path(live_root_pose_file) if live_root_pose_file else None
+        self._live_root_pose_last_write_t = 0.0
+        self._live_root_pose_write_dt = 1.0 / 20.0
+        editable_goal_file = self.config.get("EDITABLE_GOAL_FILE", "")
+        self.editable_goal_file = Path(editable_goal_file) if editable_goal_file else None
+        self._editable_goal_last_write_t = 0.0
+        self._editable_goal_write_dt = 1.0 / 20.0
+        self._editable_goal_initialized = False
+        self._editable_goal_pos = np.zeros(3, dtype=np.float64)
+        self._editable_goal_yaw = 0.0
+        self._editable_goal_step_xy = 1.00
+        self._editable_goal_step_yaw = np.deg2rad(5.0)
+        self._editable_goal_help_printed = False
+        if self._target_ghost_zmq_enabled:
+            try:
+                ctx = zmq.Context.instance()
+                sock = ctx.socket(zmq.SUB)
+                sock.setsockopt(zmq.RCVHWM, 3)
+                sock.setsockopt(zmq.LINGER, 0)
+                sock.setsockopt_string(zmq.SUBSCRIBE, self._target_ghost_zmq_topic)
+                host = str(self.config.get("TARGET_GHOST_ZMQ_HOST", "127.0.0.1"))
+                port = int(self.config.get("TARGET_GHOST_ZMQ_PORT", 5557))
+                sock.connect(f"tcp://{host}:{port}")
+                self._target_ghost_zmq_socket = sock
+                print(
+                    f"[GhostOverlay] direct ZMQ target enabled <- tcp://{host}:{port} "
+                    f"topic='{self._target_ghost_zmq_topic}'"
+                )
+            except Exception as e:
+                self._target_ghost_zmq_enabled = False
+                self._target_ghost_zmq_socket = None
+                print(f"[GhostOverlay] failed to init direct ZMQ target subscription: {e}")
         # Live current-point tracking anchors (from sim mj_data, not external JSON).
         self._track_head_offset_local = np.array([0.0, 0.0, 0.24], dtype=np.float64)
         self._track_head_render_offset = 0.20  # 20 cm along torso->head direction
@@ -273,6 +445,8 @@ class DefaultEnv:
         self.right_hand_index = []
         for i in range(self.mj_model.njnt):
             name = self.mj_model.joint(i).name
+            if name.startswith(self._target_ref_prefix):
+                continue
             if any(
                 [
                     part_name in name
@@ -474,6 +648,7 @@ class DefaultEnv:
         else:
             self.mj_data.ctrl = self.torques
         mujoco.mj_step(self.mj_model, self.mj_data)
+        self._apply_target_ref_robot_pose()
 
         self.check_fall()
 
@@ -500,61 +675,534 @@ class DefaultEnv:
 
     def update_viewer(self):
         if self.viewer is not None:
+            self._initialize_editable_goal_from_live_root()
+            if self._target_ref_root_reanchor_requested:
+                self._target_ref_root_reanchor_requested = False
+                self._reanchor_target_ref_root_to_live_robot()
+            self._write_live_root_pose_json()
+            self._write_editable_goal_pose_json()
+            self._poll_target_ghost_zmq()
+            self._log_target_ref_root_error()
             self._update_target_ghost_overlay()
             self.viewer.sync()
 
-    def _update_target_ghost_overlay(self):
-        if self.viewer is None or self.target_ghost_qpos_file is None:
+    def _apply_target_ref_robot_pose(self):
+        if (
+            not self._target_ref_robot_active
+            or self._target_ghost_qpos is None
+            or self._target_ref_root_qpos_adr is None
+        ):
             return
-        if not self.target_ghost_qpos_file.exists():
+        aligned_qpos = self._get_aligned_target_ref_qpos(self._target_ghost_qpos)
+        self.mj_data.qpos[
+            self._target_ref_root_qpos_adr : self._target_ref_root_qpos_adr + 7
+        ] = aligned_qpos[:7]
+        if self._target_ref_root_qvel_adr is not None:
+            self.mj_data.qvel[
+                self._target_ref_root_qvel_adr : self._target_ref_root_qvel_adr + 6
+            ] = 0.0
+        n_body = min(self._target_ref_body_qpos_adrs.size, aligned_qpos.size - 7)
+        if n_body > 0:
+            self.mj_data.qpos[self._target_ref_body_qpos_adrs[:n_body]] = aligned_qpos[
+                7 : 7 + n_body
+            ]
+            self.mj_data.qvel[self._target_ref_body_qvel_adrs[:n_body]] = 0.0
+        mujoco.mj_forward(self.mj_model, self.mj_data)
+
+    def _quat_wxyz_to_rotation(self, quat_wxyz: np.ndarray) -> Rotation:
+        quat_xyzw = np.array(
+            [quat_wxyz[1], quat_wxyz[2], quat_wxyz[3], quat_wxyz[0]], dtype=np.float64
+        )
+        return Rotation.from_quat(quat_xyzw)
+
+    def _rotation_to_quat_wxyz(self, rot: Rotation) -> np.ndarray:
+        quat_xyzw = rot.as_quat()
+        return np.array([quat_xyzw[3], quat_xyzw[0], quat_xyzw[1], quat_xyzw[2]], dtype=np.float64)
+
+    def _quat_wxyz_to_yaw(self, quat_wxyz: np.ndarray) -> float:
+        quat = np.asarray(quat_wxyz, dtype=np.float64)
+        w, x, y, z = float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3])
+        siny_cosp = 2.0 * (w * z + x * y)
+        cosy_cosp = 1.0 - 2.0 * (y * y + z * z)
+        return float(np.arctan2(siny_cosp, cosy_cosp))
+
+    def _wrap_to_pi(self, angle: float) -> float:
+        return float((angle + np.pi) % (2.0 * np.pi) - np.pi)
+
+    def _initialize_editable_goal_from_live_root(self):
+        """首次进入 viewer 时，把可编辑 goal 初始化到 live root。"""
+
+        if self._editable_goal_initialized or self.mj_data.qpos.size < 7:
+            return
+
+        self._editable_goal_pos = np.asarray(self.mj_data.qpos[:3], dtype=np.float64).copy()
+        self._editable_goal_yaw = self._quat_wxyz_to_yaw(np.asarray(self.mj_data.qpos[3:7], dtype=np.float64))
+        self._editable_goal_initialized = True
+
+        if not self._editable_goal_help_printed:
+            print(
+                "[EditableGoal] viewer 键位: "
+                "M=重置到当前机器人, I/K=world x +/- , J/L=world y +/- , U/O=yaw +/-"
+            )
+            self._editable_goal_help_printed = True
+
+    def _reset_editable_goal_to_live_root(self):
+        """把可编辑 goal 重新贴到当前 live robot root pose。"""
+
+        if self.mj_data.qpos.size < 7:
+            return
+        self._editable_goal_pos = np.asarray(self.mj_data.qpos[:3], dtype=np.float64).copy()
+        self._editable_goal_yaw = self._quat_wxyz_to_yaw(np.asarray(self.mj_data.qpos[3:7], dtype=np.float64))
+        self._editable_goal_initialized = True
+        print(
+            "[EditableGoal] reset -> "
+            f"pos=({self._editable_goal_pos[0]:.3f}, {self._editable_goal_pos[1]:.3f}, {self._editable_goal_pos[2]:.3f}) "
+            f"yaw={np.degrees(self._editable_goal_yaw):.1f}deg"
+        )
+
+    def _adjust_editable_goal(self, dx: float = 0.0, dy: float = 0.0, dyaw: float = 0.0):
+        """用键盘微调可编辑 goal 的 world xy 与 yaw。"""
+
+        self._initialize_editable_goal_from_live_root()
+        if not self._editable_goal_initialized:
+            return
+
+        self._editable_goal_pos[0] += float(dx)
+        self._editable_goal_pos[1] += float(dy)
+        self._editable_goal_yaw = self._wrap_to_pi(self._editable_goal_yaw + float(dyaw))
+
+        print(
+            "[EditableGoal] set -> "
+            f"pos=({self._editable_goal_pos[0]:.3f}, {self._editable_goal_pos[1]:.3f}, {self._editable_goal_pos[2]:.3f}) "
+            f"yaw={np.degrees(self._editable_goal_yaw):.1f}deg"
+        )
+
+    def _write_editable_goal_pose_json(self):
+        """把终端 A 当前可编辑 goal pose 导出给终端 C。"""
+
+        if self.editable_goal_file is None or not self._editable_goal_initialized:
+            return
+
+        now = time.time()
+        if now - self._editable_goal_last_write_t < self._editable_goal_write_dt:
+            return
+
+        payload = {
+            "timestamp": now,
+            "frame": "world",
+            "active": True,
+            "goal_pos": [
+                float(self._editable_goal_pos[0]),
+                float(self._editable_goal_pos[1]),
+                float(self._editable_goal_pos[2]),
+            ],
+            "goal_yaw": float(self._editable_goal_yaw),
+        }
+
+        try:
+            self.editable_goal_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.editable_goal_file.with_suffix(self.editable_goal_file.suffix + ".tmp")
+            with tmp_path.open("w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+            tmp_path.replace(self.editable_goal_file)
+            self._editable_goal_last_write_t = now
+        except Exception:
+            return
+
+    def _get_aligned_target_ref_qpos(self, qpos: np.ndarray) -> np.ndarray:
+        """对 incoming ref motion 应用当前累计的 root 位置重锚定偏移。
+
+        注意这里是“只平移、不旋转”：
+        - root position 会整体加上一个世界系偏移
+        - root quaternion 保持 planner / ref motion 原值不变
+        """
+
+        aligned = np.asarray(qpos, dtype=np.float64).copy()
+        if aligned.size < 7:
+            return aligned
+
+        root_pos = aligned[:3].copy()
+        root_pos = root_pos + self._target_ref_root_align_pos
+        aligned[:3] = root_pos
+        return aligned
+
+    def _reanchor_target_ref_root_to_live_robot(self):
+        """一次性把 ref motion 当前 root 位置重锚定到 live robot 当前 root 位置。
+
+        这不是“持续绑定”。
+        它做的是更新一个固定的 world-frame 平移偏移，使得当前 ref 帧的位置
+        对齐到当前 live；后续 ref motion 继续按照这个新位置基准播放，但朝向
+        仍然保持原来的 ref motion / planner 输出。
+        """
+
+        if not self._target_ref_robot_active or self._target_ghost_qpos is None:
+            print("[GhostOverlay] Enter: 当前没有 ref motion，无法重锚定")
+            return
+        if self.mj_data.qpos.size < 7 or self._target_ghost_qpos.size < 7:
+            print("[GhostOverlay] Enter: qpos 尺寸异常，无法重锚定")
+            return
+
+        current_ref_qpos = self._get_aligned_target_ref_qpos(self._target_ghost_qpos)
+        live_root_pos = np.asarray(self.mj_data.qpos[:3], dtype=np.float64).copy()
+        ref_root_pos = current_ref_qpos[:3].copy()
+        delta_pos = live_root_pos - ref_root_pos
+        self._target_ref_root_align_pos = self._target_ref_root_align_pos + delta_pos
+        self._apply_target_ref_robot_pose()
+
+        print(
+            "[GhostOverlay] Enter: 已将 ref motion 当前 root position 平移到 live robot；"
+            "root quaternion 保持不变"
+        )
+
+    def _mujoco_key_callback(self, key):
+        """统一处理 MuJoCo viewer 键盘事件。"""
+
+        try:
+            import glfw
+        except ImportError:
+            glfw = None
+
+        if self.elastic_band is not None:
+            self.elastic_band.MujuocoKeyCallback(key)
+
+        if glfw is None:
+            return
+
+        if key in (glfw.KEY_ENTER, glfw.KEY_KP_ENTER):
+            self._target_ref_root_reanchor_requested = True
+        elif key == glfw.KEY_M:
+            self._reset_editable_goal_to_live_root()
+        elif key == glfw.KEY_I:
+            self._adjust_editable_goal(dx=self._editable_goal_step_xy)
+        elif key == glfw.KEY_K:
+            self._adjust_editable_goal(dx=-self._editable_goal_step_xy)
+        elif key == glfw.KEY_L:
+            self._adjust_editable_goal(dy=self._editable_goal_step_xy)
+        elif key == glfw.KEY_J:
+            self._adjust_editable_goal(dy=-self._editable_goal_step_xy)
+        elif key == glfw.KEY_U:
+            self._adjust_editable_goal(dyaw=self._editable_goal_step_yaw)
+        elif key == glfw.KEY_O:
+            self._adjust_editable_goal(dyaw=-self._editable_goal_step_yaw)
+
+    def _poll_target_ghost_zmq(self):
+        if not self._target_ghost_zmq_enabled or self._target_ghost_zmq_socket is None:
+            return
+        while True:
+            try:
+                msg = self._target_ghost_zmq_socket.recv(flags=zmq.NOBLOCK)
+                # print(f"[GhostOverlay] recv raw message: {len(msg)} bytes")
+            except zmq.Again:
+                # print("[GhostOverlay] recv: no pending ZMQ message")
+                break
+            except Exception as e:
+                print(f"[GhostOverlay] recv failed: {e}")
+                return
+
+            topic_bytes = self._target_ghost_zmq_topic.encode()
+            if not msg.startswith(topic_bytes):
+                preview = msg[: min(len(msg), 64)]
+                # print(
+                #     "[GhostOverlay] recv message with unexpected topic prefix: "
+                #     f"expected={topic_bytes!r} got_prefix={preview!r}"
+                # )
+                continue
+            payload = msg[len(topic_bytes) :]
+            try:
+                raw = msgpack.unpackb(payload, raw=False)
+                if isinstance(raw, dict):
+                    print(f"[GhostOverlay] unpack ok, keys={sorted(raw.keys())}")
+                else:
+                    print(f"[GhostOverlay] unpack ok, payload type={type(raw).__name__}")
+            except Exception as e:
+                print(f"[GhostOverlay] unpack failed: {e}")
+                continue
+
+            bt = raw.get("base_trans_target", None)
+            bq = raw.get("base_quat_target", None)
+            jq = raw.get("body_q_target", None)
+            print(
+                "[GhostOverlay] target fields lens: "
+                f"bt={len(bt) if isinstance(bt, (list, tuple)) else 'NA'} "
+                f"bq={len(bq) if isinstance(bq, (list, tuple)) else 'NA'} "
+                f"jq={len(jq) if isinstance(jq, (list, tuple)) else 'NA'}"
+            )
+            if not (isinstance(bt, (list, tuple)) and len(bt) >= 3):
+                continue
+            if not (isinstance(bq, (list, tuple)) and len(bq) >= 4):
+                continue
+            if not (isinstance(jq, (list, tuple)) and len(jq) >= 29):
+                continue
+
+            qpos = np.asarray(list(bt[:3]) + list(bq[:4]) + list(jq[:29]), dtype=np.float64)
+            if qpos.size < 36:
+                print(
+                    "[GhostOverlay] received direct ZMQ target qpos with insufficient size: "
+                    f"{qpos.size} < 36"
+                )
+                continue
+            self._target_ghost_qpos = qpos[:36].copy()
+            self._target_track_mode = "none"
+            self._target_track_target_points = {}
+            self._target_track_current_points = {}
+            self._target_track_target_qpos = None
+            self._target_ghost_zmq_last_recv_t = time.time()
+            self._apply_target_ref_robot_pose()
+            if not self._target_ghost_zmq_logged_once:
+                print(
+                    "[GhostOverlay] received direct ZMQ target qpos "
+                    f"root=({self._target_ghost_qpos[0]:.3f}, {self._target_ghost_qpos[1]:.3f}, {self._target_ghost_qpos[2]:.3f})"
+                )
+                self._target_ghost_zmq_logged_once = True
+
+    def _write_live_root_pose_json(self):
+        """把终端 A 当前 live robot 的 root pose 导出给外部工具使用。"""
+
+        if self.live_root_pose_file is None or self.mj_data.qpos.size < 7:
+            return
+
+        now = time.time()
+        if now - self._live_root_pose_last_write_t < self._live_root_pose_write_dt:
+            return
+
+        root_pos = np.asarray(self.mj_data.qpos[:3], dtype=np.float64)
+        root_quat = np.asarray(self.mj_data.qpos[3:7], dtype=np.float64)
+        payload = {
+            "timestamp": now,
+            "frame": "world",
+            "root_pos": [float(root_pos[0]), float(root_pos[1]), float(root_pos[2])],
+            "root_quat_wxyz": [
+                float(root_quat[0]),
+                float(root_quat[1]),
+                float(root_quat[2]),
+                float(root_quat[3]),
+            ],
+        }
+
+        try:
+            self.live_root_pose_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.live_root_pose_file.with_suffix(self.live_root_pose_file.suffix + ".tmp")
+            with tmp_path.open("w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+            tmp_path.replace(self.live_root_pose_file)
+            self._live_root_pose_last_write_t = now
+        except Exception:
+            return
+
+    def _log_target_ref_root_error(self):
+        """在终端 A 打印 live robot 与 ref robot 的 root pose 误差。"""
+
+        if (
+            not self._target_ref_robot_active
+            or self._target_ref_root_qpos_adr is None
+            or self.mj_data.qpos.size < 7
+        ):
+            return
+
+        now = time.time()
+        if now - self._target_ref_root_err_last_log_t < 0.5:
+            return
+
+        ref_qpos_adr = int(self._target_ref_root_qpos_adr)
+        if ref_qpos_adr + 7 > self.mj_data.qpos.size:
+            return
+
+        live_root_pos = np.asarray(self.mj_data.qpos[:3], dtype=np.float64)
+        live_root_quat = np.asarray(self.mj_data.qpos[3:7], dtype=np.float64)
+        ref_root_pos = np.asarray(self.mj_data.qpos[ref_qpos_adr : ref_qpos_adr + 3], dtype=np.float64)
+        ref_root_quat = np.asarray(
+            self.mj_data.qpos[ref_qpos_adr + 3 : ref_qpos_adr + 7], dtype=np.float64
+        )
+
+        dpos = ref_root_pos - live_root_pos
+        dist_xy = float(np.linalg.norm(dpos[:2]))
+        dist_xyz = float(np.linalg.norm(dpos))
+        dyaw = self._wrap_to_pi(self._quat_wxyz_to_yaw(ref_root_quat) - self._quat_wxyz_to_yaw(live_root_quat))
+        dyaw_deg = float(np.degrees(dyaw))
+
+        print(
+            "[RefRootErr] "
+            f"live=({live_root_pos[0]:.3f}, {live_root_pos[1]:.3f}, {live_root_pos[2]:.3f}) "
+            f"ref=({ref_root_pos[0]:.3f}, {ref_root_pos[1]:.3f}, {ref_root_pos[2]:.3f}) "
+            f"dx={dpos[0]:+.3f} dy={dpos[1]:+.3f} dz={dpos[2]:+.3f} "
+            f"dist_xy={dist_xy:.3f} dist_xyz={dist_xyz:.3f} yaw_err={dyaw_deg:+.1f}deg"
+        )
+        self._target_ref_root_err_last_log_t = now
+
+    def _get_target_ref_root_error_state(self) -> dict[str, np.ndarray | float] | None:
+        """返回 live/ref root error 的几何可视化信息。"""
+
+        if (
+            not self._target_ref_robot_active
+            or self._target_ref_root_qpos_adr is None
+            or self.mj_data.qpos.size < 7
+        ):
+            return None
+
+        ref_qpos_adr = int(self._target_ref_root_qpos_adr)
+        if ref_qpos_adr + 7 > self.mj_data.qpos.size:
+            return None
+
+        live_root_pos = np.asarray(self.mj_data.qpos[:3], dtype=np.float64).copy()
+        live_root_quat = np.asarray(self.mj_data.qpos[3:7], dtype=np.float64).copy()
+        ref_root_pos = np.asarray(self.mj_data.qpos[ref_qpos_adr : ref_qpos_adr + 3], dtype=np.float64).copy()
+        ref_root_quat = np.asarray(
+            self.mj_data.qpos[ref_qpos_adr + 3 : ref_qpos_adr + 7], dtype=np.float64
+        ).copy()
+
+        dpos = ref_root_pos - live_root_pos
+        dist_xy = float(np.linalg.norm(dpos[:2]))
+        dist_xyz = float(np.linalg.norm(dpos))
+        dyaw = self._wrap_to_pi(
+            self._quat_wxyz_to_yaw(ref_root_quat) - self._quat_wxyz_to_yaw(live_root_quat)
+        )
+
+        return {
+            "live_root_pos": live_root_pos,
+            "live_root_quat": live_root_quat,
+            "ref_root_pos": ref_root_pos,
+            "ref_root_quat": ref_root_quat,
+            "dpos": dpos,
+            "dist_xy": dist_xy,
+            "dist_xyz": dist_xyz,
+            "dyaw": float(dyaw),
+        }
+
+    def _parse_goal_markers(self, raw_markers) -> list[dict[str, np.ndarray | float | str]]:
+        out: list[dict[str, np.ndarray | float | str]] = []
+        if not isinstance(raw_markers, list):
+            return out
+
+        for idx, item in enumerate(raw_markers):
+            if not isinstance(item, dict):
+                continue
+
+            position = item.get("position", None)
+            if not (isinstance(position, (list, tuple)) and len(position) >= 3):
+                continue
+
+            rgba = item.get("rgba", [1.0, 0.0, 0.0, 1.0])
+            if not (isinstance(rgba, (list, tuple)) and len(rgba) >= 4):
+                rgba = [1.0, 0.0, 0.0, 1.0]
+
+            heading = item.get("heading", None)
+            width = item.get("width", item.get("radius", 0.014))
+            length = item.get("length", 0.30)
+            radius = item.get("radius", 0.045)
+            try:
+                radius_val = float(radius)
+            except Exception:
+                radius_val = 0.045
+            try:
+                width_val = float(width)
+            except Exception:
+                width_val = 0.014
+            try:
+                length_val = float(length)
+            except Exception:
+                length_val = 0.30
+
+            heading_val = None
+            if isinstance(heading, (int, float)):
+                heading_val = float(heading)
+
+            out.append(
+                {
+                    "name": str(item.get("name", f"goal_{idx + 1}")),
+                    "position": np.array(
+                        [float(position[0]), float(position[1]), float(position[2])], dtype=np.float64
+                    ),
+                    "rgba": np.array(
+                        [float(rgba[0]), float(rgba[1]), float(rgba[2]), float(rgba[3])], dtype=np.float32
+                    ),
+                    "radius": max(0.005, radius_val),
+                    "width": max(0.002, width_val),
+                    "length": max(0.02, length_val),
+                    "heading": heading_val,
+                }
+            )
+
+        return out
+
+    def _update_target_ghost_overlay(self):
+        if self.viewer is None:
+            return
+        has_direct_zmq_payload = self._target_ghost_qpos is not None and self._target_ghost_zmq_enabled
+        has_file_payload = self.target_ghost_qpos_file is not None and self.target_ghost_qpos_file.exists()
+        has_editable_goal_payload = self._editable_goal_initialized
+        if not has_file_payload and not has_direct_zmq_payload and not has_editable_goal_payload:
             return
 
         try:
-            mtime = self.target_ghost_qpos_file.stat().st_mtime
-            if mtime > self._target_ghost_mtime:
-                with self.target_ghost_qpos_file.open("r", encoding="utf-8") as f:
-                    raw = json.load(f)
+            if has_file_payload:
+                mtime = self.target_ghost_qpos_file.stat().st_mtime
+                if mtime > self._target_ghost_mtime:
+                    with self.target_ghost_qpos_file.open("r", encoding="utf-8") as f:
+                        raw = json.load(f)
 
-                # Track mode payload:
-                # {"target": {k:[x,y,z]}, "current": {k:[x,y,z]}, "error": {...}}
-                if isinstance(raw, dict) and (
-                    isinstance(raw.get("target"), dict) or isinstance(raw.get("current"), dict)
-                ):
-                    def _to_points_dict(obj):
-                        out = {}
-                        if not isinstance(obj, dict):
+                    if isinstance(raw, dict):
+                        self._goal_markers = self._parse_goal_markers(raw.get("goal_markers", []))
+                    else:
+                        self._goal_markers = []
+
+                    # Track mode payload:
+                    # {"target_mode":"live_current"|"qpos"|"none", "target_qpos":[...], "target_point_overrides":{...}}
+                    if isinstance(raw, dict) and (
+                        raw.get("target_mode") is not None
+                        or isinstance(raw.get("target_qpos"), (list, tuple))
+                        or isinstance(raw.get("target"), dict)
+                    ):
+                        def _to_points_dict(obj):
+                            out = {}
+                            if not isinstance(obj, dict):
+                                return out
+                            for k, v in obj.items():
+                                if isinstance(v, (list, tuple)) and len(v) >= 3:
+                                    out[k] = np.array([float(v[0]), float(v[1]), float(v[2])], dtype=np.float64)
                             return out
-                        for k, v in obj.items():
-                            if isinstance(v, (list, tuple)) and len(v) >= 3:
-                                out[k] = np.array([float(v[0]), float(v[1]), float(v[2])], dtype=np.float64)
-                        return out
 
-                    self._target_track_target_points = _to_points_dict(raw.get("target", {}))
-                    self._target_track_current_points = _to_points_dict(raw.get("current", {}))
-                    self._target_ghost_qpos = None
-                    self._target_ghost_mtime = mtime
-                    if not self._target_ghost_loaded_once:
-                        print(
-                            f"[GhostOverlay] loaded 5-point track payload from {self.target_ghost_qpos_file}"
+                        legacy_target_from_live_current = bool(raw.get("target_from_live_current", False))
+                        self._target_track_mode = str(
+                            raw.get("target_mode", "live_current" if legacy_target_from_live_current else "points")
                         )
-                        self._target_ghost_loaded_once = True
-
-                qpos = None
-                # Support {"qpos":[...]} and raw list formats.
-                if isinstance(raw, dict) and isinstance(raw.get("qpos"), (list, tuple)):
-                    qpos = np.asarray(raw["qpos"], dtype=np.float64)
-                elif isinstance(raw, (list, tuple)):
-                    qpos = np.asarray(raw, dtype=np.float64)
-
-                if qpos is not None and qpos.size >= self.mj_model.nq:
-                    self._target_ghost_qpos = qpos[: self.mj_model.nq].copy()
-                    self._target_ghost_mtime = mtime
-                    if not self._target_ghost_loaded_once:
-                        print(
-                            f"[GhostOverlay] loaded qpos from {self.target_ghost_qpos_file} "
-                            f"(nq={self._target_ghost_qpos.size})"
+                        self._target_track_target_points = _to_points_dict(raw.get("target", {}))
+                        self._target_track_current_points = _to_points_dict(raw.get("current", {}))
+                        self._target_track_target_point_overrides = _to_points_dict(
+                            raw.get("target_point_overrides", {})
                         )
-                        self._target_ghost_loaded_once = True
+                        target_qpos = raw.get("target_qpos", None)
+                        if isinstance(target_qpos, (list, tuple)) and len(target_qpos) >= self._primary_robot_nq:
+                            self._target_track_target_qpos = np.asarray(
+                                target_qpos[: self._primary_robot_nq], dtype=np.float64
+                            )
+                        else:
+                            self._target_track_target_qpos = None
+                        if not has_direct_zmq_payload:
+                            self._target_ghost_qpos = None
+                        self._target_ghost_mtime = mtime
+                        if not self._target_ghost_loaded_once:
+                            print(
+                                f"[GhostOverlay] loaded 5-point track payload from {self.target_ghost_qpos_file}"
+                            )
+                            self._target_ghost_loaded_once = True
+
+                    qpos = None
+                    # Support {"qpos":[...]} and raw list formats.
+                    if isinstance(raw, dict) and isinstance(raw.get("qpos"), (list, tuple)):
+                        qpos = np.asarray(raw["qpos"], dtype=np.float64)
+                    elif isinstance(raw, (list, tuple)):
+                        qpos = np.asarray(raw, dtype=np.float64)
+
+                    if qpos is not None and qpos.size >= 36 and not has_direct_zmq_payload:
+                        self._target_ghost_qpos = qpos[:36].copy()
+                        self._apply_target_ref_robot_pose()
+                        self._target_ghost_mtime = mtime
+                        if not self._target_ghost_loaded_once:
+                            print(
+                                f"[GhostOverlay] loaded qpos from {self.target_ghost_qpos_file} "
+                                f"(nq={self._target_ghost_qpos.size})"
+                            )
+                            self._target_ghost_loaded_once = True
         except Exception:
             return
 
@@ -562,27 +1210,248 @@ class DefaultEnv:
             with self.viewer.lock():
                 scn = self.viewer.user_scn
                 if scn.maxgeom <= 0:
-                    if not self._target_ghost_warned_no_scene:
-                        print("[GhostOverlay] user_scn.maxgeom=0, cannot draw ghost.")
-                        self._target_ghost_warned_no_scene = True
                     return
                 scn.ngeom = 0
+                drew_overlay = False
+
+                # Draw goal markers when provided by an external JSON payload.
+                if self._goal_markers:
+                    mat = np.eye(3, dtype=np.float64).flatten()
+                    for marker in self._goal_markers:
+                        if scn.ngeom >= scn.maxgeom:
+                            break
+                        geom = scn.geoms[scn.ngeom]
+                        heading = marker.get("heading", None)
+                        if isinstance(heading, (int, float)):
+                            start_pos = np.asarray(marker["position"], dtype=np.float64)
+                            end_pos = start_pos.copy()
+                            end_pos[0] += float(marker["length"]) * np.cos(float(heading))
+                            end_pos[1] += float(marker["length"]) * np.sin(float(heading))
+                            mujoco.mjv_initGeom(
+                                geom,
+                                int(mujoco.mjtGeom.mjGEOM_ARROW),
+                                np.array([0.01, 0.01, 0.01], dtype=np.float64),
+                                start_pos,
+                                mat,
+                                np.asarray(marker["rgba"], dtype=np.float32),
+                            )
+                            mujoco.mjv_connector(
+                                geom,
+                                int(mujoco.mjtGeom.mjGEOM_ARROW),
+                                float(marker["width"]),
+                                start_pos,
+                                end_pos,
+                            )
+                        else:
+                            radius = float(marker["radius"])
+                            size = np.array([radius, radius, radius], dtype=np.float64)
+                            mujoco.mjv_initGeom(
+                                geom,
+                                int(mujoco.mjtGeom.mjGEOM_SPHERE),
+                                size,
+                                np.asarray(marker["position"], dtype=np.float64),
+                                mat,
+                                np.asarray(marker["rgba"], dtype=np.float32),
+                            )
+                        geom.category = int(mujoco.mjtCatBit.mjCAT_DECOR)
+                        geom.emission = 1.0
+                        scn.ngeom += 1
+                        drew_overlay = True
+
+                if self._editable_goal_initialized:
+                    mat = np.eye(3, dtype=np.float64).flatten()
+                    goal_pos = self._editable_goal_pos.copy()
+                    live_goal_anchor = np.asarray(self.mj_data.qpos[:3], dtype=np.float64).copy()
+                    live_goal_anchor[2] = goal_pos[2]
+                    heading_tip = goal_pos.copy()
+                    heading_tip[0] += 0.20 * np.cos(self._editable_goal_yaw)
+                    heading_tip[1] += 0.20 * np.sin(self._editable_goal_yaw)
+
+                    # Cyan bead-chain from current live root to editable target root.
+                    goal_vec = goal_pos - live_goal_anchor
+                    goal_dist_xy = float(np.linalg.norm(goal_vec[:2]))
+                    if goal_dist_xy > 1e-6:
+                        n_goal_beads = int(min(220, max(2, np.ceil(goal_dist_xy / 0.05) + 1)))
+                        for i in range(n_goal_beads):
+                            if scn.ngeom >= scn.maxgeom:
+                                break
+                            a = float(i) / float(max(1, n_goal_beads - 1))
+                            bead_pos = live_goal_anchor * (1.0 - a) + goal_pos * a
+                            bead_pos[2] += 0.015
+                            bead_radius = 0.014 if i not in (0, n_goal_beads - 1) else 0.018
+                            geom = scn.geoms[scn.ngeom]
+                            mujoco.mjv_initGeom(
+                                geom,
+                                int(mujoco.mjtGeom.mjGEOM_SPHERE),
+                                np.array([bead_radius, bead_radius, bead_radius], dtype=np.float64),
+                                bead_pos,
+                                mat,
+                                np.array([0.10, 0.95, 1.00, 0.92], dtype=np.float32),
+                            )
+                            geom.category = int(mujoco.mjtCatBit.mjCAT_DECOR)
+                            geom.emission = 1.0
+                            scn.ngeom += 1
+                            drew_overlay = True
+
+                    if scn.ngeom < scn.maxgeom:
+                        geom = scn.geoms[scn.ngeom]
+                        mujoco.mjv_initGeom(
+                            geom,
+                            int(mujoco.mjtGeom.mjGEOM_SPHERE),
+                            np.array([0.060, 0.060, 0.060], dtype=np.float64),
+                            goal_pos,
+                            mat,
+                            np.array([1.0, 0.85, 0.10, 0.95], dtype=np.float32),
+                        )
+                        geom.category = int(mujoco.mjtCatBit.mjCAT_DECOR)
+                        geom.emission = 1.0
+                        scn.ngeom += 1
+                        drew_overlay = True
+
+                    if scn.ngeom < scn.maxgeom:
+                        geom = scn.geoms[scn.ngeom]
+                        mujoco.mjv_initGeom(
+                            geom,
+                            int(mujoco.mjtGeom.mjGEOM_SPHERE),
+                            np.array([0.028, 0.028, 0.028], dtype=np.float64),
+                            heading_tip,
+                            mat,
+                            np.array([1.0, 0.45, 0.05, 0.98], dtype=np.float32),
+                        )
+                        geom.category = int(mujoco.mjtCatBit.mjCAT_DECOR)
+                        geom.emission = 1.0
+                        scn.ngeom += 1
+                        drew_overlay = True
+
+                root_err_state = self._get_target_ref_root_error_state()
+                if root_err_state is not None:
+                    live_root_pos = np.asarray(root_err_state["live_root_pos"], dtype=np.float64)
+                    ref_root_pos = np.asarray(root_err_state["ref_root_pos"], dtype=np.float64)
+                    live_root_quat = np.asarray(root_err_state["live_root_quat"], dtype=np.float64)
+                    ref_root_quat = np.asarray(root_err_state["ref_root_quat"], dtype=np.float64)
+                    dist_xy = float(root_err_state["dist_xy"])
+
+                    mat = np.eye(3, dtype=np.float64).flatten()
+                    live_vis = live_root_pos.copy()
+                    ref_vis = ref_root_pos.copy()
+                    live_vis[2] += 0.04
+                    ref_vis[2] += 0.04
+
+                    # Error color: green -> yellow -> red as dist_xy grows.
+                    t = float(np.clip(dist_xy / 1.0, 0.0, 1.0))
+                    err_rgba = np.array([1.0, 1.0 - 0.75 * t, 0.15, 0.95], dtype=np.float32)
+
+                    # End-point markers for live/ref roots.
+                    for pos, rgba, radius in (
+                        (live_vis, np.array([0.15, 1.0, 0.15, 0.98], dtype=np.float32), 0.040),
+                        (ref_vis, np.array([1.0, 0.20, 0.20, 0.98], dtype=np.float32), 0.040),
+                    ):
+                        if scn.ngeom >= scn.maxgeom:
+                            break
+                        geom = scn.geoms[scn.ngeom]
+                        mujoco.mjv_initGeom(
+                            geom,
+                            int(mujoco.mjtGeom.mjGEOM_SPHERE),
+                            np.array([radius, radius, radius], dtype=np.float64),
+                            pos,
+                            mat,
+                            rgba,
+                        )
+                        geom.category = int(mujoco.mjtCatBit.mjCAT_DECOR)
+                        geom.emission = 1.0
+                        scn.ngeom += 1
+                        drew_overlay = True
+
+                    # Draw a bead-chain between live root and ref root so error magnitude is visible in scene.
+                    n_beads = int(min(12, max(2, np.ceil(dist_xy / 0.08) + 1)))
+                    for i in range(n_beads):
+                        if scn.ngeom >= scn.maxgeom:
+                            break
+                        a = float(i) / float(max(1, n_beads - 1))
+                        bead_pos = live_vis * (1.0 - a) + ref_vis * a
+                        bead_radius = 0.018 if i not in (0, n_beads - 1) else 0.022
+                        geom = scn.geoms[scn.ngeom]
+                        mujoco.mjv_initGeom(
+                            geom,
+                            int(mujoco.mjtGeom.mjGEOM_SPHERE),
+                            np.array([bead_radius, bead_radius, bead_radius], dtype=np.float64),
+                            bead_pos,
+                            mat,
+                            err_rgba,
+                        )
+                        geom.category = int(mujoco.mjtCatBit.mjCAT_DECOR)
+                        geom.emission = 1.0
+                        scn.ngeom += 1
+                        drew_overlay = True
+
+                    # Heading indicator beads for live/ref yaw.
+                    for base_pos, quat, rgba in (
+                        (live_vis, live_root_quat, np.array([0.10, 0.90, 0.90, 0.98], dtype=np.float32)),
+                        (ref_vis, ref_root_quat, np.array([1.0, 0.55, 0.10, 0.98], dtype=np.float32)),
+                    ):
+                        yaw = self._quat_wxyz_to_yaw(quat)
+                        heading_tip = base_pos.copy()
+                        heading_tip[0] += 0.18 * np.cos(yaw)
+                        heading_tip[1] += 0.18 * np.sin(yaw)
+                        if scn.ngeom >= scn.maxgeom:
+                            break
+                        geom = scn.geoms[scn.ngeom]
+                        mujoco.mjv_initGeom(
+                            geom,
+                            int(mujoco.mjtGeom.mjGEOM_SPHERE),
+                            np.array([0.022, 0.022, 0.022], dtype=np.float64),
+                            heading_tip,
+                            mat,
+                            rgba,
+                        )
+                        geom.category = int(mujoco.mjtCatBit.mjCAT_DECOR)
+                        geom.emission = 1.0
+                        scn.ngeom += 1
+                        drew_overlay = True
+
                 # Draw point-track overlay when provided.
-                if self._target_track_target_points or self._target_track_current_points:
+                if (
+                    self._target_track_mode != "none"
+                    or self._target_track_target_points
+                    or self._target_track_target_qpos is not None
+                ):
                     # Use large, bright markers for easy visibility in MuJoCo viewer.
                     target_radius = np.array([0.023, 0.023, 0.023], dtype=np.float64)
                     current_radius = np.array([0.038, 0.038, 0.038], dtype=np.float64)
                     target_head_radius = np.array([0.031, 0.031, 0.031], dtype=np.float64)
                     current_head_radius = np.array([0.050, 0.050, 0.050], dtype=np.float64)
                     mat = np.eye(3, dtype=np.float64).flatten()
-                    live_current_points = self._get_live_track_current_points()
+                    live_current_points = self._get_track_points_from_data(self.mj_data)
+                    if self._target_track_mode == "live_current":
+                        target_points = {k: v.copy() for k, v in live_current_points.items()}
+                    elif self._target_track_mode == "qpos" and self._target_track_target_qpos is not None:
+                        target_points = self._get_track_points_from_qpos(
+                            self._target_track_target_qpos,
+                            self._target_track_target_point_overrides,
+                        )
+                    else:
+                        target_points = self._target_track_target_points
 
-                    for label, p in self._target_track_target_points.items():
+                    if target_points:
+                        errors = self._compute_track_point_errors(target_points, live_current_points)
+                        now = time.time()
+                        if now - self._target_track_last_err_log_t > 0.5:
+                            # print(
+                            #     "[TrackErr] "
+                            #     f"mean={errors.get('mean', -1.0):.3f}m "
+                            #     f"max={errors.get('max', -1.0):.3f}m "
+                            #     f"head={errors.get('head', -1.0):.3f} "
+                            #     f"lh={errors.get('left_hand', -1.0):.3f} "
+                            #     f"rh={errors.get('right_hand', -1.0):.3f} "
+                            #     f"lf={errors.get('left_foot', -1.0):.3f} "
+                            #     f"rf={errors.get('right_foot', -1.0):.3f}"
+                            # )
+                            self._target_track_last_err_log_t = now
+
+                    for label, p in target_points.items():
                         if scn.ngeom >= scn.maxgeom:
                             break
                         p_draw = p.copy()
-                        if label == "head":
-                            p_draw = p_draw + self._get_head_link_direction_world() * self._track_head_render_offset
                         geom = scn.geoms[scn.ngeom]
                         mujoco.mjv_initGeom(
                             geom,
@@ -595,13 +1464,12 @@ class DefaultEnv:
                         geom.category = int(mujoco.mjtCatBit.mjCAT_DECOR)
                         geom.emission = 0.8
                         scn.ngeom += 1
+                        drew_overlay = True
 
                     for label, p in live_current_points.items():
                         if scn.ngeom >= scn.maxgeom:
                             break
                         p_draw = p.copy()
-                        if label == "head":
-                            p_draw = p_draw + self._get_head_link_direction_world() * self._track_head_render_offset
                         geom = scn.geoms[scn.ngeom]
                         mujoco.mjv_initGeom(
                             geom,
@@ -614,64 +1482,27 @@ class DefaultEnv:
                         geom.category = int(mujoco.mjtCatBit.mjCAT_DECOR)
                         geom.emission = 1.0
                         scn.ngeom += 1
+                        drew_overlay = True
 
-                    if (not self._target_ghost_drawn_once) and scn.ngeom > 0:
+                if (not self._target_track_drawn_once) and drew_overlay:
                         print(
-                            f"[GhostOverlay] drew {scn.ngeom} tracking points "
-                            f"(target + live current from sim joints)"
+                            f"[GhostOverlay] drew {scn.ngeom} overlay geoms "
+                            f"(goal markers / tracking points)"
                         )
-                        self._target_ghost_drawn_once = True
-                    return
-
-                if self._target_ghost_qpos is None:
-                    return
-
-                self._target_ghost_data.qpos[:] = self._target_ghost_qpos
-                self._target_ghost_data.qvel[:] = 0.0
-                mujoco.mj_forward(self.mj_model, self._target_ghost_data)
-
-                for gid in self._target_ghost_geom_ids:
-                    if scn.ngeom >= scn.maxgeom:
-                        break
-                    geom = scn.geoms[scn.ngeom]
-                    geom_type = int(self.mj_model.geom_type[gid])
-                    size = np.asarray(self.mj_model.geom_size[gid], dtype=np.float64)
-                    pos = np.asarray(self._target_ghost_data.geom_xpos[gid], dtype=np.float64).copy()
-                    pos[2] += 0.002  # Avoid z-fighting when close to the real robot.
-                    mat = np.asarray(self._target_ghost_data.geom_xmat[gid], dtype=np.float64)
-                    base_rgba = np.asarray(self.mj_model.geom_rgba[gid], dtype=np.float32)
-                    rgb = 0.35 * base_rgba[:3] + 0.65 * np.array([1.0, 0.15, 0.15], dtype=np.float32)
-                    rgba = np.array([rgb[0], rgb[1], rgb[2], self.target_ghost_alpha], dtype=np.float32)
-                    mujoco.mjv_initGeom(
-                        geom,
-                        geom_type,
-                        size,
-                        pos,
-                        mat,
-                        rgba,
-                    )
-                    geom.dataid = int(self.mj_model.geom_dataid[gid])
-                    geom.objtype = int(mujoco.mjtObj.mjOBJ_GEOM)
-                    geom.objid = int(gid)
-                    geom.category = int(mujoco.mjtCatBit.mjCAT_DECOR)
-                    geom.emission = 0.35
-                    scn.ngeom += 1
-
-                if (not self._target_ghost_drawn_once) and scn.ngeom > 0:
-                    print(f"[GhostOverlay] drew {scn.ngeom} ghost geoms (alpha={self.target_ghost_alpha:.2f})")
-                    self._target_ghost_drawn_once = True
+                        self._target_track_drawn_once = True
+                return
         except Exception:
             return
 
-    def _get_live_track_current_points(self) -> dict[str, np.ndarray]:
+    def _get_track_points_from_data(self, mj_data) -> dict[str, np.ndarray]:
         out: dict[str, np.ndarray] = {}
         for label, body_id in self._track_anchor_ids.items():
-            p = np.asarray(self.mj_data.xpos[body_id], dtype=np.float64).copy()
+            p = np.asarray(mj_data.xpos[body_id], dtype=np.float64).copy()
             if label == "head":
                 body_name = mujoco.mj_id2name(self.mj_model, mujoco.mjtObj.mjOBJ_BODY, body_id)
                 # If no explicit head body exists, lift torso point to approximate head position.
                 if body_name != "head_link":
-                    quat_wxyz = np.asarray(self.mj_data.xquat[body_id], dtype=np.float64)
+                    quat_wxyz = np.asarray(mj_data.xquat[body_id], dtype=np.float64)
                     quat_xyzw = np.array(
                         [quat_wxyz[1], quat_wxyz[2], quat_wxyz[3], quat_wxyz[0]],
                         dtype=np.float64,
@@ -679,6 +1510,43 @@ class DefaultEnv:
                     p = p + Rotation.from_quat(quat_xyzw).apply(self._track_head_offset_local)
             out[label] = p
         return out
+
+    def _get_track_points_from_qpos(
+        self,
+        qpos: np.ndarray,
+        overrides: dict[str, np.ndarray] | None = None,
+    ) -> dict[str, np.ndarray]:
+        full_qpos = self.mj_data.qpos.copy()
+        n = min(qpos.size, self._primary_robot_nq)
+        full_qpos[:n] = qpos[:n]
+        self._target_ghost_data.qpos[:] = full_qpos
+        self._target_ghost_data.qvel[:] = 0.0
+        mujoco.mj_forward(self.mj_model, self._target_ghost_data)
+        out = self._get_track_points_from_data(self._target_ghost_data)
+        if overrides:
+            for label, p in overrides.items():
+                out[label] = np.asarray(p, dtype=np.float64).copy()
+        return out
+
+    def _compute_track_point_errors(
+        self, target_points: dict[str, np.ndarray], current_points: dict[str, np.ndarray]
+    ) -> dict[str, float]:
+        errors: dict[str, float] = {}
+        vals = []
+        for label, tp in target_points.items():
+            cp = current_points.get(label)
+            if cp is None:
+                continue
+            d = float(np.linalg.norm(tp - cp))
+            errors[label] = d
+            vals.append(d)
+        if vals:
+            errors["mean"] = float(np.mean(vals))
+            errors["max"] = float(np.max(vals))
+        else:
+            errors["mean"] = -1.0
+            errors["max"] = -1.0
+        return errors
 
     def _get_head_link_direction_world(self) -> np.ndarray:
         # Direction from torso toward head in world frame.
@@ -742,7 +1610,7 @@ class DefaultEnv:
             self.elastic_band.handle_keyboard_button(key)
 
         if key == "backspace":
-            self.reset()
+            self.reset(to_target_position=True)
         if key == "v":
             self.update_viewer_camera()
         if key in ["up", "down", "left", "right"]:
@@ -766,8 +1634,14 @@ class DefaultEnv:
             print(f"Warning: Self-collision detected: {contact_bodies}")
         return self_collision
 
-    def reset(self):
+    def reset(self, to_target_position: bool = False):
         mujoco.mj_resetData(self.mj_model, self.mj_data)
+        if to_target_position and self._target_ghost_qpos is not None:
+            self.mj_data.qpos[:3] = self._target_ghost_qpos[:3]
+            if self._target_ghost_qpos.size >= 7:
+                self.mj_data.qpos[3:7] = self._target_ghost_qpos[3:7]
+        self._apply_target_ref_robot_pose()
+        mujoco.mj_forward(self.mj_model, self.mj_data)
 
 
 class BaseSimulator:

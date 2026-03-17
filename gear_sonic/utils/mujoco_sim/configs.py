@@ -91,6 +91,12 @@ def override_wbc_config(
         "enable_natural_walk": config.enable_natural_walk,
         "TARGET_GHOST_QPOS_FILE": config.target_ghost_qpos_file,
         "TARGET_GHOST_ALPHA": config.target_ghost_alpha,
+        "TARGET_GHOST_ZMQ_ENABLE": config.target_ghost_zmq_enable,
+        "TARGET_GHOST_ZMQ_HOST": config.target_ghost_zmq_host,
+        "TARGET_GHOST_ZMQ_PORT": config.target_ghost_zmq_port,
+        "TARGET_GHOST_ZMQ_TOPIC": config.target_ghost_zmq_topic,
+        "LIVE_ROOT_POSE_FILE": config.live_root_pose_file,
+        "EDITABLE_GOAL_FILE": config.editable_goal_file,
     }
 
     if missed_keys_only:
@@ -349,6 +355,24 @@ class SimLoopConfig(BaseConfig):
 
     target_ghost_alpha: float = 0.45
     """Ghost robot transparency alpha in MuJoCo viewer (0~1)."""
+
+    target_ghost_zmq_enable: bool = False
+    """Subscribe deploy realtime target motion directly in terminal-A MuJoCo viewer."""
+
+    target_ghost_zmq_host: str = "127.0.0.1"
+    """Deploy realtime debug host for direct target-ghost subscription."""
+
+    target_ghost_zmq_port: int = 5557
+    """Deploy realtime debug port for direct target-ghost subscription."""
+
+    target_ghost_zmq_topic: str = "g1_debug"
+    """Deploy realtime debug topic prefix for direct target-ghost subscription."""
+
+    live_root_pose_file: str = "ydy_scripts/outputs/mujoco_live_root_pose.json"
+    """Terminal-A writes current live robot root pose here for external tools."""
+
+    editable_goal_file: str = "ydy_scripts/outputs/mujoco_editable_goal_pose.json"
+    """Terminal-A writes the manually editable goal pose here for terminal-C."""
 
     verbose: bool = False
     """Verbose output, override the base config verbose"""
