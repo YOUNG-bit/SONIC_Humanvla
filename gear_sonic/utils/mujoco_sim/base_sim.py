@@ -1088,6 +1088,7 @@ class DefaultEnv:
             heading = item.get("heading", None)
             width = item.get("width", item.get("radius", 0.014))
             length = item.get("length", 0.30)
+            active = bool(item.get("active", False))
             radius = item.get("radius", 0.045)
             try:
                 radius_val = float(radius)
@@ -1119,6 +1120,7 @@ class DefaultEnv:
                     "width": max(0.002, width_val),
                     "length": max(0.02, length_val),
                     "heading": heading_val,
+                    "active": active,
                 }
             )
 
@@ -1224,6 +1226,22 @@ class DefaultEnv:
                         heading = marker.get("heading", None)
                         if isinstance(heading, (int, float)):
                             start_pos = np.asarray(marker["position"], dtype=np.float64)
+                            if bool(marker.get("active", False)):
+                                mujoco.mjv_initGeom(
+                                    geom,
+                                    int(mujoco.mjtGeom.mjGEOM_SPHERE),
+                                    np.array([0.060, 0.060, 0.060], dtype=np.float64),
+                                    start_pos,
+                                    mat,
+                                    np.array([1.0, 1.0, 0.25, 0.50], dtype=np.float32),
+                                )
+                                geom.category = int(mujoco.mjtCatBit.mjCAT_DECOR)
+                                geom.emission = 1.0
+                                scn.ngeom += 1
+                                drew_overlay = True
+                                if scn.ngeom >= scn.maxgeom:
+                                    break
+                                geom = scn.geoms[scn.ngeom]
                             end_pos = start_pos.copy()
                             end_pos[0] += float(marker["length"]) * np.cos(float(heading))
                             end_pos[1] += float(marker["length"]) * np.sin(float(heading))

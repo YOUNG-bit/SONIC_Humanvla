@@ -364,7 +364,15 @@ python ydy_scripts/ydy_target_position_planner_demo.py \
 - 中间 goal 的位置会插值；
 - 中间 goal 的 heading 不再单独做角度插值，而是直接指向“下一个 goal”；
 - 最后一个 goal 才保留最终 target heading；
+- 当当前朝向和目标朝向差小于阈值时，不再鼓弧，所有 subgoal 都落在当前位置到目标位置的连线上；
+- 当朝向差大于阈值时，才生成弧线；
+- 弧线往哪边鼓只由“目标朝向相对当前朝向偏左还是偏右”决定：
+  - 目标朝向偏右：从左边过去；
+  - 目标朝向偏左：从右边过去；
+- 每个时刻发给 planner 的 `movement_direction` 和 `facing_direction`，
+  都统一取“当前 root 指向当前 active goal 的连线方向”；
 - 空间轨迹不是“当前 root 到目标 root 的直线连线”，而是带弧度的曲线轨迹；
+- 当前正在 follow 的 active goal 会在终端 A 里被额外高亮显示；
 - 中间 goal 进入约 `1.0m` 范围内就切到下一个；
 - 中间插值 goal 默认速度是 `0.25 m/s`；
 - 最后一个 goal 默认速度是 `0.30 m/s`。

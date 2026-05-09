@@ -194,8 +194,9 @@ def write_goal_overlay_json(
         green = 0.82 * (1.0 - t) + 0.08 * t
         blue = 0.82 * (1.0 - t) + 0.08 * t
         alpha = 0.96
-        width = 0.020 if idx == active_goal_index else 0.014
-        length = 0.42 if idx == active_goal_index else 0.30
+        is_active = idx == active_goal_index
+        width = 0.028 if is_active else 0.014
+        length = 0.52 if is_active else 0.30
         goal_markers.append(
             {
                 "name": f"goal_{idx + 1}",
@@ -204,6 +205,7 @@ def write_goal_overlay_json(
                 "rgba": [1.0, float(green), float(blue), alpha],
                 "width": width,
                 "length": length,
+                "active": is_active,
             }
         )
 
@@ -385,6 +387,7 @@ def build_curved_interpolated_goals(
     final_goal: GoalNode,
     interp_dist_per_goal: float,
     interp_angle_step_deg: float,
+    curve_enable_angle_threshold_deg: float,
     interp_speed: float,
     final_speed: float,
 ) -> tuple[list[GoalNode], list[float]]:
@@ -394,8 +397,11 @@ def build_curved_interpolated_goals(
     - 距离每超过 `interp_dist_per_goal`，增加 1 个中间 goal；
     - 朝向差每超过 `interp_angle_step_deg`，增加 1 个中间 goal；
     - 最终中间点数取二者的较大值；
-    - 空间轨迹不是直线，而是在起点/终点切线约束基础上，再加入横向弯曲量，
-      生成一条更平滑的弧线型 Bezier 轨迹。
+    - 当当前朝向与目标朝向差小于阈值时，不额外鼓弧，所有 subgoal 直接落在
+      起点和终点的连线上；
+    - 当朝向差超过阈值时，才生成带弧度的 Bezier 轨迹；
+    - 弧线往哪边鼓，只由“目标朝向相对当前朝向偏左还是偏右”决定，
+      不再参考目标点位于左/右侧。
     """
 
     final_dist = math.hypot(final_goal.pose.x - start_pose.x, final_goal.pose.y - start_pose.y)
@@ -412,38 +418,38 @@ def build_curved_interpolated_goals(
     handle_len = max(0.35 * final_dist, 0.6)
     handle_len = min(handle_len, max(1.0, 0.5 * final_dist))
 
-    # 额外加一个横向弯曲量，避免轨迹退化成“当前 root 到目标 root 的直线连线”。
-    # 优先用 heading 变化方向决定弯曲侧；若 heading 差太小，则退回到
-    # “目标点相对当前朝向位于左/右侧” 来确定弯曲方向。
-    start_to_goal = (final_goal.pose.x - start_pose.x, final_goal.pose.y - start_pose.y)
-    side_sign = 1.0 if heading_delta >= 0.0 else -1.0
-    if abs(heading_delta_deg) < 1.0:
-        lateral_cross = start_dir[0] * start_to_goal[1] - start_dir[1] * start_to_goal[0]
-        if abs(lateral_cross) > 1e-6:
-            side_sign = 1.0 if lateral_cross >= 0.0 else -1.0
-
-    start_left = (-start_dir[1], start_dir[0])
-    final_left = (-final_dir[1], final_dir[0])
-    bow_mag = max(0.12 * final_dist, 0.25)
-    bow_mag += 0.012 * heading_delta_deg
-    bow_mag = min(bow_mag, max(0.5, 0.35 * final_dist))
-
-    p0 = (start_pose.x, start_pose.y)
-    p1 = (
-        start_pose.x + handle_len * start_dir[0] + side_sign * bow_mag * start_left[0],
-        start_pose.y + handle_len * start_dir[1] + side_sign * bow_mag * start_left[1],
-    )
-    p3 = (final_goal.pose.x, final_goal.pose.y)
-    p2 = (
-        final_goal.pose.x - handle_len * final_dir[0] + side_sign * bow_mag * final_left[0],
-        final_goal.pose.y - handle_len * final_dir[1] + side_sign * bow_mag * final_left[1],
-    )
-
     points: list[tuple[float, float]] = []
-    for i in range(1, num_segments + 1):
-        a = float(i) / float(num_segments)
-        gx, gy = cubic_bezier_point(p0, p1, p2, p3, a)
-        points.append((gx, gy))
+    use_curved_path = heading_delta_deg >= float(curve_enable_angle_threshold_deg)
+    p0 = (start_pose.x, start_pose.y)
+    p3 = (final_goal.pose.x, final_goal.pose.y)
+    if use_curved_path:
+        # 目标朝向偏右（heading_delta < 0）-> 轨迹从左边过去；
+        # 目标朝向偏左（heading_delta > 0）-> 轨迹从右边过去。
+        side_sign = -1.0 if heading_delta >= 0.0 else 1.0
+        start_left = (-start_dir[1], start_dir[0])
+        final_left = (-final_dir[1], final_dir[0])
+        bow_mag = max(0.06 * final_dist, 0.12)
+        bow_mag += 0.006 * heading_delta_deg
+        bow_mag = min(bow_mag, max(0.25, 0.18 * final_dist))
+
+        p1 = (
+            start_pose.x + handle_len * start_dir[0] + side_sign * bow_mag * start_left[0],
+            start_pose.y + handle_len * start_dir[1] + side_sign * bow_mag * start_left[1],
+        )
+        p2 = (
+            final_goal.pose.x - handle_len * final_dir[0] + side_sign * bow_mag * final_left[0],
+            final_goal.pose.y - handle_len * final_dir[1] + side_sign * bow_mag * final_left[1],
+        )
+        for i in range(1, num_segments + 1):
+            a = float(i) / float(num_segments)
+            gx, gy = cubic_bezier_point(p0, p1, p2, p3, a)
+            points.append((gx, gy))
+    else:
+        for i in range(1, num_segments + 1):
+            a = float(i) / float(num_segments)
+            gx = start_pose.x * (1.0 - a) + final_goal.pose.x * a
+            gy = start_pose.y * (1.0 - a) + final_goal.pose.y * a
+            points.append((gx, gy))
 
     goals: list[GoalNode] = []
     speeds: list[float] = []
@@ -585,6 +591,12 @@ def parse_args() -> argparse.Namespace:
         help="朝向差每超过多少度增加 1 个中间 goal，默认 5.0deg",
     )
     p.add_argument(
+        "--curve-enable-angle-threshold-deg",
+        type=float,
+        default=10.0,
+        help="当前朝向与目标朝向差小于该阈值时不鼓弧，直接走直线，默认 10deg",
+    )
+    p.add_argument(
         "--interp-switch-threshold",
         type=float,
         default=1.0,
@@ -695,7 +707,6 @@ def main() -> int:
     pub.send(build_command_message(start=False, stop=False, planner=True))
 
     dt = 1.0 / max(args.loop_hz, 1e-6)
-    facing_blend = max(0.0, min(1.0, float(args.facing_blend)))
 
     try:
         with KeyReader() as kr:
@@ -850,6 +861,7 @@ def main() -> int:
                                 final_goal=goal_node,
                                 interp_dist_per_goal=args.interp_dist_per_goal,
                                 interp_angle_step_deg=args.interp_angle_step_deg,
+                                curve_enable_angle_threshold_deg=args.curve_enable_angle_threshold_deg,
                                 interp_speed=args.interp_speed,
                                 final_speed=args.speed,
                             )
@@ -952,30 +964,16 @@ def main() -> int:
                                 time.sleep(dt - elapsed)
                             continue
                     else:
-                        # movement 始终朝向目标点。
+                        # 对当前 active goal，movement_direction 和 facing_direction
+                        # 都严格使用“当前 root 指向该 goal 的连线方向”。
+                        # 这样无论是中间插值 goal 还是最终 goal，planner 收到的
+                        # 都是朝向当前目标点的方向，而不是别的混合 heading。
                         ux, uy = normalize_vec2(dx, dy)
-
-                        # facing 希望“不要和当前 heading 差太大”。
-                        # 做法：把当前朝向与采样目标 heading 做一个线性混合。
-                        if latest_live_yaw is not None:
-                            current_yaw = float(latest_live_yaw)
-                        elif latest_measured_qpos is not None:
-                            current_yaw = quat_wxyz_to_yaw(latest_measured_qpos[3:7])
-                        elif latest_target_qpos is not None:
-                            current_yaw = quat_wxyz_to_yaw(latest_target_qpos[3:7])
-                        else:
-                            current_yaw = math.atan2(uy, ux)
-
-                        current_fx, current_fy = math.cos(current_yaw), math.sin(current_yaw)
-                        desired_heading = goal_heading if goal_heading is not None else math.atan2(uy, ux)
-                        desired_fx, desired_fy = math.cos(desired_heading), math.sin(desired_heading)
-                        mix_fx = (1.0 - facing_blend) * current_fx + facing_blend * desired_fx
-                        mix_fy = (1.0 - facing_blend) * current_fy + facing_blend * desired_fy
-                        mix_fx, mix_fy = normalize_vec2(mix_fx, mix_fy)
+                        face_x, face_y = ux, uy
 
                         mode = int(args.mode)
                         movement = [ux, uy, 0.0]
-                        facing = [mix_fx, mix_fy, 0.0]
+                        facing = [face_x, face_y, 0.0]
                         speed = (
                             float(goal_speed_queue[goal_index])
                             if goal_speed_queue and goal_index < len(goal_speed_queue)
@@ -991,7 +989,7 @@ def main() -> int:
                                 f"goal_dist={dist:.3f} "
                                 f"speed={speed:.2f} "
                                 f"movement=({ux:.3f}, {uy:.3f}) "
-                                f"facing=({mix_fx:.3f}, {mix_fy:.3f})"
+                                f"facing=({face_x:.3f}, {face_y:.3f})"
                             )
                             last_track_log_t = now
                 else:
